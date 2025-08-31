@@ -1,26 +1,26 @@
 #!/bin/bash
 
-# Host Controller Desktop Startup Script - Terminal Mode
-# Opens a terminal window and runs the application in it
+# Host Controller Desktop Startup Script
+# Runs when user logs into desktop environment
 
 # Logging function
 log_message() {
     echo "$(date '+%Y-%m-%d %H:%M:%S'): $1" >> "$HOME/host_controller_startup.log"
 }
 
-log_message "Host Controller desktop startup initiated (Terminal Mode)"
+log_message "Host Controller desktop startup initiated"
 
 # Wait a bit for desktop to fully load
-sleep 10
+sleep 5
 
 # Change to script directory
-cd "/home/groot/krnltech/DataCollector"
+cd "/home/jetson/Projects/DataCollector"
 
 # Activate virtual environment if available
-if [ -n "/home/groot/krnltech/DataCollector/venv" ] && [ -f "/home/groot/krnltech/DataCollector/venv/bin/activate" ]; then
-    log_message "Activating virtual environment: /home/groot/krnltech/DataCollector/venv"
-    source "/home/groot/krnltech/DataCollector/venv/bin/activate"
-    PYTHON_CMD="/home/groot/krnltech/DataCollector/venv/bin/python"
+if [ -n "/home/jetson/venv_detectron2" ] && [ -f "/home/jetson/venv_detectron2/bin/activate" ]; then
+    log_message "Activating virtual environment: /home/jetson/venv_detectron2"
+    source "/home/jetson/venv_detectron2/bin/activate"
+    PYTHON_CMD="/home/jetson/venv_detectron2/bin/python"
 else
     PYTHON_CMD="python3"
 fi
@@ -61,13 +61,13 @@ echo "Press Ctrl+C to stop"
 echo "======================================"
 
 # Change to script directory
-cd "/home/groot/krnltech/DataCollector"
+cd "/home/jetson/Projects/DataCollector"
 
 # Activate virtual environment if available
-if [ -d "venv" ] && [ -f "venv/bin/activate" ]; then
+if [ -n "/home/jetson/venv_detectron2" ] && [ -f "/home/jetson/venv_detectron2/bin/activate" ]; then
     echo "Activating virtual environment..."
-    source "venv/bin/activate"
-    PYTHON_CMD="venv/bin/python"
+    source "/home/jetson/venv_detectron2/bin/activate"
+    PYTHON_CMD="/home/jetson/venv_detectron2/bin/python"
 else
     echo "Using system Python..."
     PYTHON_CMD="python3"
