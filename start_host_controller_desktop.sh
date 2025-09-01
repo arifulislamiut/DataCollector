@@ -12,7 +12,7 @@ log_message "Host Controller desktop startup initiated"
 
 # Wait a bit for desktop to fully load
 sleep 5
-
+echo "Changing to script directory"
 # Change to script directory
 cd "/home/jetson/Projects/DataCollector"
 

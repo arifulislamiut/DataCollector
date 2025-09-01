@@ -58,84 +58,8 @@ EOF
 
 # Create the desktop startup script
 DESKTOP_SCRIPT="$SCRIPT_DIR/start_host_controller_desktop.sh"
-echo "Creating desktop startup script: $DESKTOP_SCRIPT"
-
-cat > "$DESKTOP_SCRIPT" << EOF
-#!/bin/bash
-
-# Host Controller Desktop Startup Script
-# Runs when user logs into desktop environment
-
-# Logging function
-log_message() {
-    echo "\$(date '+%Y-%m-%d %H:%M:%S'): \$1" >> "\$HOME/host_controller_startup.log"
-}
-
-log_message "Host Controller desktop startup initiated"
-
-# Wait a bit for desktop to fully load
-sleep 5
-
-# Change to script directory
-cd "$SCRIPT_DIR"
-
-# Activate virtual environment if available
-if [ -n "$VENV_PATH" ] && [ -f "$VENV_PATH/bin/activate" ]; then
-    log_message "Activating virtual environment: $VENV_PATH"
-    source "$VENV_PATH/bin/activate"
-    PYTHON_CMD="$VENV_PATH/bin/python"
-else
-    PYTHON_CMD="python3"
-fi
-
-# Check if already running
-if pgrep -f "host_controller.py" > /dev/null; then
-    log_message "Host Controller already running, exiting"
-    exit 0
-fi
-
-# Start Host Controller
-log_message "Starting Host Controller with \$PYTHON_CMD"
-"\$PYTHON_CMD" "$HOST_CONTROLLER_PATH" >> "\$HOME/host_controller.log" 2>&1 &
-PID=\$!
-
-# Save PID for monitoring
-echo \$PID > "\$HOME/host_controller.pid"
-log_message "Host Controller started with PID: \$PID"
-
-# Create a simple watchdog script
-cat > "\$HOME/host_controller_watchdog.sh" << 'WATCHDOG_EOF'
-#!/bin/bash
-while true; do
-    if [ -f "\$HOME/host_controller.pid" ]; then
-        PID=\$(cat "\$HOME/host_controller.pid")
-        if ! kill -0 "\$PID" 2>/dev/null; then
-            echo "\$(date '+%Y-%m-%d %H:%M:%S'): Host Controller died, restarting..." >> "\$HOME/host_controller_startup.log"
-            cd "$SCRIPT_DIR"
-            if [ -n "$VENV_PATH" ] && [ -f "$VENV_PATH/bin/activate" ]; then
-                source "$VENV_PATH/bin/activate"
-                PYTHON_CMD="$VENV_PATH/bin/python"
-            else
-                PYTHON_CMD="python3"
-            fi
-            "\$PYTHON_CMD" "$HOST_CONTROLLER_PATH" >> "\$HOME/host_controller.log" 2>&1 &
-            echo \$! > "\$HOME/host_controller.pid"
-        fi
-    fi
-    sleep 30
-done
-WATCHDOG_EOF
-
-chmod +x "\$HOME/host_controller_watchdog.sh"
-
-# Start watchdog in background
-nohup "\$HOME/host_controller_watchdog.sh" >/dev/null 2>&1 &
-
-log_message "Host Controller startup complete with watchdog"
-EOF
-
 chmod +x "$DESKTOP_SCRIPT"
-echo -e "${GREEN}✓${NC} Desktop startup script created"
+echo -e "${GREEN}✓${NC} Desktop startup script permitted"
 
 # Disable the systemd service if it exists
 if systemctl is-enabled host-controller >/dev/null 2>&1; then
