@@ -19,26 +19,66 @@ from datetime import datetime
 
 class ButtonController:
     def __init__(self, config_file="controller_config.json"):
-        self.device = self.find_device()
+        self.devices = self.find_devices()
         self.running_processes = {}
-        self.serial_port = None
+        self.serial_ports = {}
         self.monitoring = False
         self.config_file = config_file
-        self.hardware_mode = self.device is not None
+        self.hardware_mode = len(self.devices) > 0
         self.venv_python = self.get_venv_python()
         
         self.setup_logging()
         self.setup_signal_handlers()
         self.load_config()
         
-    def find_device(self):
-        """Find the input device, only use stable symlink"""
-        # Only use the stable udev symlink - no fallbacks to USB devices
-        if os.path.exists('/dev/input-device'):
-            return '/dev/input-device'
+    def find_devices(self):
+        """Find all available input devices"""
+        device_candidates = [
+            '/dev/input-device',      # Hardware device
+            '/tmp/input-virtual'      # Mock device for testing
+        ]
         
-        # Return None if stable device not found - will use keyboard input mode
-        return None
+        found_devices = []
+        for device_path in device_candidates:
+            if os.path.exists(device_path):
+                found_devices.append(device_path)
+        
+        return found_devices
+    
+    def get_terminal_command(self):
+        """Get the best available terminal emulator command"""
+        # List of terminal emulators to try (in order of preference)
+        terminals = [
+            ('gnome-terminal', ['gnome-terminal', '--', 'bash', '-c']),
+            ('xfce4-terminal', ['xfce4-terminal', '--command']),
+            ('konsole', ['konsole', '-e']),
+            ('xterm', ['xterm', '-e']),
+            ('mate-terminal', ['mate-terminal', '--command']),
+            ('lxterminal', ['lxterminal', '--command']),
+            ('terminator', ['terminator', '-e'])
+        ]
+        
+        for name, cmd in terminals:
+            try:
+                # Check if terminal is available
+                result = subprocess.run(['which', name], capture_output=True, text=True)
+                if result.returncode == 0:
+                    self.logger.debug(f"Found terminal emulator: {name}")
+                    return cmd
+            except Exception:
+                continue
+        
+        # Fallback - try to detect desktop environment
+        desktop = os.environ.get('XDG_CURRENT_DESKTOP', '').lower()
+        if 'gnome' in desktop:
+            return ['gnome-terminal', '--', 'bash', '-c']
+        elif 'kde' in desktop:
+            return ['konsole', '-e']
+        elif 'xfce' in desktop:
+            return ['xfce4-terminal', '--command']
+        
+        # Final fallback
+        return ['xterm', '-e']
     
     def get_venv_python(self):
         """Get the path to the virtual environment's Python interpreter"""
@@ -58,7 +98,7 @@ class ButtonController:
     def setup_logging(self):
         """Configure logging for industrial monitoring"""
         logging.basicConfig(
-            level=logging.INFO,
+            level=logging.DEBUG,  # Changed to DEBUG for troubleshooting
             format='%(asctime)s [%(levelname)s] %(message)s',
             handlers=[
                 logging.FileHandler('button_controller.log'),
@@ -69,7 +109,7 @@ class ButtonController:
         self.logger.info("="*50)
         self.logger.info("Button Controller Starting")
         if self.hardware_mode:
-            self.logger.info(f"Device: {self.device}")
+            self.logger.info(f"Found {len(self.devices)} device(s): {', '.join(self.devices)}")
         else:
             self.logger.warning("WARNING: No serial device found. Running in software-only mode.")
             self.logger.warning("Connect ESP32/NodeMCU or run setup_hardware.sh for hardware button support.")
@@ -84,7 +124,7 @@ class ButtonController:
     def load_config(self):
         """Load button command mappings from config file"""
         default_config = {
-            "device": self.device,
+            "devices": self.devices,
             "baudrate": 115200,
             "commands": {
                 "start": [self.venv_python, "capture_fhd.py"],
@@ -124,22 +164,57 @@ class ButtonController:
             self.config = default_config
     
     def monitor_buttons(self):
-        """Main button monitoring loop"""
+        """Main button monitoring loop - handles multiple devices"""
         if not self.hardware_mode:
             self.logger.info("Software-only mode: Hardware button monitoring disabled")
             self.logger.info("Available commands can be triggered via keyboard input or API")
             self.software_mode_loop()
             return
-            
+        
+        # Set monitoring flag BEFORE starting threads
+        self.monitoring = True
+        
+        # Start monitoring threads for each device
+        monitor_threads = []
+        for device in self.devices:
+            thread = threading.Thread(
+                target=self.monitor_single_device,
+                args=(device,),
+                daemon=True
+            )
+            thread.start()
+            monitor_threads.append(thread)
+            self.logger.info(f"Started monitoring thread for {device}")
+        
+        self.logger.info(f"Serial monitoring started for {len(self.devices)} device(s) - Ready for button input")
+        
+        try:
+            # Keep main thread alive while monitoring
+            while self.monitoring:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            self.logger.info("Keyboard interrupt received")
+        
+        # Wait for all threads to finish
+        self.monitoring = False
+        for thread in monitor_threads:
+            thread.join(timeout=2)
+        
+        self.logger.info("Serial monitoring stopped")
+    
+    def monitor_single_device(self, device_path):
+        """Monitor a single device in its own thread"""
         retry_count = 0
         max_retries = 5
         
-        while retry_count < max_retries:
+        self.logger.debug(f"Starting monitor thread for {device_path}")
+        
+        while self.monitoring and retry_count < max_retries:
             try:
-                self.logger.info(f"Opening serial connection: {self.device}")
+                self.logger.info(f"Opening serial connection: {device_path}")
                 
                 with serial.Serial(
-                    port=self.device,
+                    port=device_path,
                     baudrate=self.config.get('baudrate', 115200),
                     timeout=1.0,
                     bytesize=serial.EIGHTBITS,
@@ -147,9 +222,8 @@ class ButtonController:
                     stopbits=serial.STOPBITS_ONE
                 ) as ser:
                     
-                    self.serial_port = ser
-                    self.monitoring = True
-                    self.logger.info("Serial monitoring started - Ready for button input")
+                    self.serial_ports[device_path] = ser
+                    self.logger.info(f"Connected to {device_path}")
                     
                     # Reset retry counter on successful connection
                     retry_count = 0
@@ -157,35 +231,44 @@ class ButtonController:
                     while self.monitoring:
                         try:
                             if ser.in_waiting > 0:
+                                self.logger.debug(f"Data available: {ser.in_waiting} bytes")
                                 # Read command from serial
-                                command = ser.readline().decode('utf-8', errors='ignore').strip().lower()
+                                raw_data = ser.readline()
+                                self.logger.debug(f"Raw data: {raw_data}")
+                                command = raw_data.decode('utf-8', errors='ignore').strip().lower()
+                                self.logger.debug(f"Decoded command: '{command}'")
                                 if command:
-                                    self.handle_command(command)
+                                    self.handle_command(command, device_path)
                             
                             time.sleep(0.1)  # Prevent CPU spinning
                             
                         except serial.SerialException as e:
-                            self.logger.error(f"Serial read error: {e}")
+                            self.logger.error(f"Serial read error on {device_path}: {e}")
                             break
                         except Exception as e:
-                            self.logger.error(f"Unexpected error in monitoring loop: {e}")
+                            self.logger.error(f"Unexpected error in monitoring loop for {device_path}: {e}")
                             break
                             
             except serial.SerialException as e:
                 retry_count += 1
-                self.logger.error(f"Failed to open {self.device}: {e}")
-                if retry_count < max_retries:
+                self.logger.error(f"Failed to open {device_path}: {e}")
+                if retry_count < max_retries and self.monitoring:
                     wait_time = retry_count * 2  # Exponential backoff
-                    self.logger.info(f"Retrying in {wait_time} seconds... ({retry_count}/{max_retries})")
+                    self.logger.info(f"Retrying {device_path} in {wait_time} seconds... ({retry_count}/{max_retries})")
                     time.sleep(wait_time)
                 else:
-                    self.logger.error("Max retries reached. Exiting.")
+                    if self.monitoring:
+                        self.logger.error(f"Max retries reached for {device_path}")
                     break
             except Exception as e:
-                self.logger.error(f"Unexpected error: {e}")
+                self.logger.error(f"Unexpected error on {device_path}: {e}")
                 break
+            finally:
+                # Clean up serial port reference
+                if device_path in self.serial_ports:
+                    del self.serial_ports[device_path]
         
-        self.logger.info("Serial monitoring stopped")
+        self.logger.info(f"Monitoring stopped for {device_path}")
     
     def software_mode_loop(self):
         """Software-only mode - accept keyboard input for testing"""
@@ -205,9 +288,10 @@ class ButtonController:
         except KeyboardInterrupt:
             self.logger.info("Software mode interrupted by user")
     
-    def handle_command(self, command):
+    def handle_command(self, command, device_source=None):
         """Handle button commands with process tracking"""
-        self.logger.info(f"Button pressed: {command.upper()}")
+        device_info = f" (from {device_source})" if device_source else ""
+        self.logger.info(f"Button pressed: {command.upper()}{device_info}")
         
         # Special handling for start/stop commands with process tracking
         if command == "start":
@@ -224,62 +308,128 @@ class ButtonController:
                 self.logger.info(f"Available commands: {list(self.config['commands'].keys())}")
     
     def start_capture(self):
-        """Start camera capture with process tracking"""
+        """Start camera capture in a new terminal window"""
         if 'capture' in self.running_processes:
-            proc = self.running_processes['capture']
-            if proc.poll() is None:  # Still running
-                self.logger.info("Camera capture already running")
+            terminal_proc, script_proc = self.running_processes['capture']
+            if terminal_proc.poll() is None:  # Terminal still running
+                self.logger.info("Camera capture terminal already open")
                 return
             else:
                 # Process ended, remove from tracking
                 del self.running_processes['capture']
         
         try:
-            # Start camera capture using venv python
+            # Get terminal command
+            terminal_cmd = self.get_terminal_command()
             capture_script = self.config['scripts'].get('capture', 'capture_fhd.py')
-            process = subprocess.Popen(
-                [self.venv_python, capture_script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+            
+            # Create the command to run in the terminal
+            script_command = f"{self.venv_python} {capture_script}"
+            
+            # Different terminal emulators have different syntax
+            if terminal_cmd[0] == 'gnome-terminal':
+                # gnome-terminal -- bash -c "command; read -p 'Press Enter to close...'"
+                full_cmd = terminal_cmd + [f"{script_command}; echo ''; echo 'Camera capture finished. Press Enter to close terminal...'; read"]
+            elif terminal_cmd[0] in ['xfce4-terminal', 'mate-terminal', 'lxterminal']:
+                # These use --command
+                full_cmd = terminal_cmd + [f"bash -c '{script_command}; echo; echo \"Camera capture finished. Press Enter to close terminal...\"; read'"]
+            else:
+                # xterm, konsole, terminator use -e
+                full_cmd = terminal_cmd + ['bash', '-c', f"{script_command}; echo; echo 'Camera capture finished. Press Enter to close terminal...'; read"]
+            
+            self.logger.debug(f"Terminal command: {' '.join(full_cmd)}")
+            
+            # Start the terminal with the script
+            terminal_process = subprocess.Popen(
+                full_cmd,
                 cwd=os.getcwd()
             )
             
-            self.running_processes['capture'] = process
-            self.logger.info(f"Started camera capture (PID: {process.pid})")
+            # Give terminal time to start
+            time.sleep(1)
             
-            # Start thread to monitor process output
-            threading.Thread(
-                target=self.monitor_process_output,
-                args=(process, 'capture'),
-                daemon=True
-            ).start()
+            # Find the python script process (child of terminal)
+            script_process = None
+            try:
+                # Look for the capture script process
+                result = subprocess.run(
+                    ['pgrep', '-f', capture_script],
+                    capture_output=True,
+                    text=True
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    script_pids = result.stdout.strip().split('\n')
+                    # Get the most recent PID
+                    script_pid = int(script_pids[-1])
+                    # Create a mock process object for tracking
+                    script_process = type('MockProcess', (), {
+                        'pid': script_pid,
+                        'poll': lambda: None if self.is_process_running(script_pid) else 0,
+                        'terminate': lambda: os.kill(script_pid, signal.SIGTERM),
+                        'kill': lambda: os.kill(script_pid, signal.SIGKILL)
+                    })()
+            except Exception as e:
+                self.logger.debug(f"Could not find script process: {e}")
+            
+            # Store both processes
+            self.running_processes['capture'] = (terminal_process, script_process)
+            
+            self.logger.info(f"Started camera capture in new terminal (Terminal PID: {terminal_process.pid})")
+            if script_process:
+                self.logger.info(f"Script process PID: {script_process.pid}")
             
         except Exception as e:
-            self.logger.error(f"Failed to start camera capture: {e}")
+            self.logger.error(f"Failed to start camera capture in terminal: {e}")
+    
+    def is_process_running(self, pid):
+        """Check if a process is still running"""
+        try:
+            os.kill(pid, 0)  # Send signal 0 (does nothing, just checks if process exists)
+            return True
+        except OSError:
+            return False
     
     def stop_capture(self):
-        """Stop camera capture"""
+        """Stop camera capture and close terminal window"""
         stopped = False
         
-        # First try to stop tracked process
+        # First try to stop tracked processes
         if 'capture' in self.running_processes:
-            proc = self.running_processes['capture']
+            terminal_proc, script_proc = self.running_processes['capture']
+            
+            # Stop the script process first
+            if script_proc:
+                try:
+                    if script_proc.poll() is None:  # Still running
+                        self.logger.info(f"Terminating script process (PID: {script_proc.pid})")
+                        script_proc.terminate()
+                        time.sleep(2)  # Give it time to terminate gracefully
+                        
+                        if script_proc.poll() is None:  # Still running, force kill
+                            script_proc.kill()
+                            self.logger.info("Force killed script process")
+                        
+                        stopped = True
+                except Exception as e:
+                    self.logger.error(f"Error stopping script process: {e}")
+            
+            # Close the terminal window
             try:
-                proc.terminate()
-                proc.wait(timeout=5)
-                del self.running_processes['capture']
-                self.logger.info(f"Stopped camera capture (PID: {proc.pid})")
-                stopped = True
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
-                del self.running_processes['capture']
-                self.logger.info("Force killed camera capture")
-                stopped = True
+                if terminal_proc.poll() is None:  # Terminal still running
+                    self.logger.info(f"Closing terminal window (PID: {terminal_proc.pid})")
+                    terminal_proc.terminate()
+                    time.sleep(1)
+                    
+                    if terminal_proc.poll() is None:  # Still running, force kill
+                        terminal_proc.kill()
+                        self.logger.info("Force closed terminal window")
             except Exception as e:
-                self.logger.error(f"Error stopping tracked process: {e}")
+                self.logger.error(f"Error closing terminal: {e}")
+            
+            # Remove from tracking
+            del self.running_processes['capture']
         
-        # Fallback: kill any capture_fhd processes
+        # Fallback: kill any capture_fhd processes system-wide
         if not stopped:
             try:
                 result = subprocess.run(
@@ -289,10 +439,16 @@ class ButtonController:
                 )
                 if result.returncode == 0:
                     self.logger.info("Killed capture_fhd processes via pkill")
+                    stopped = True
                 else:
                     self.logger.info("No capture_fhd processes found to kill")
             except Exception as e:
                 self.logger.error(f"Failed to pkill capture processes: {e}")
+        
+        if stopped:
+            self.logger.info("Camera capture stopped and terminal closed")
+        else:
+            self.logger.warning("No running capture process found")
     
     def execute_command(self, command_name, cmd_list):
         """Execute a command from config"""
@@ -351,14 +507,42 @@ class ButtonController:
         self.monitoring = False
         
         # Stop all running processes
-        for name, process in self.running_processes.items():
+        for name, process_info in self.running_processes.items():
             try:
-                if process.poll() is None:  # Still running
-                    self.logger.info(f"Stopping {name}...")
-                    process.terminate()
-                    process.wait(timeout=5)
+                if isinstance(process_info, tuple):  # Terminal + script process
+                    terminal_proc, script_proc = process_info
+                    
+                    # Stop script first
+                    if script_proc and script_proc.poll() is None:
+                        self.logger.info(f"Stopping {name} script...")
+                        script_proc.terminate()
+                        time.sleep(1)
+                        if script_proc.poll() is None:
+                            script_proc.kill()
+                    
+                    # Close terminal
+                    if terminal_proc.poll() is None:
+                        self.logger.info(f"Closing {name} terminal...")
+                        terminal_proc.terminate()
+                        time.sleep(1)
+                        if terminal_proc.poll() is None:
+                            terminal_proc.kill()
+                
+                else:  # Regular process
+                    if process_info.poll() is None:  # Still running
+                        self.logger.info(f"Stopping {name}...")
+                        process_info.terminate()
+                        process_info.wait(timeout=5)
+                        
             except subprocess.TimeoutExpired:
-                process.kill()
+                if isinstance(process_info, tuple):
+                    terminal_proc, script_proc = process_info
+                    if terminal_proc.poll() is None:
+                        terminal_proc.kill()
+                    if script_proc and script_proc.poll() is None:
+                        script_proc.kill()
+                else:
+                    process_info.kill()
                 self.logger.info(f"Force killed {name}")
             except Exception as e:
                 self.logger.error(f"Error stopping {name}: {e}")

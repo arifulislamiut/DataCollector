@@ -11,6 +11,7 @@ import time
 import pty
 import select
 import serial
+import tempfile
 from PyQt5.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                             QHBoxLayout, QLabel, QLineEdit, QPushButton,
                             QTextEdit, QGroupBox, QComboBox, QMessageBox)
@@ -23,10 +24,12 @@ class VirtualSerialPort(QThread):
     data_received = pyqtSignal(str)
     status_update = pyqtSignal(str)
     
-    def __init__(self):
+    def __init__(self, custom_name=None):
         super().__init__()
         self.master_fd = None
         self.slave_name = None
+        self.custom_symlink = None
+        self.custom_name = custom_name
         self.running = False
         
     def run(self):
@@ -36,8 +39,13 @@ class VirtualSerialPort(QThread):
             self.master_fd, slave_fd = pty.openpty()
             self.slave_name = os.ttyname(slave_fd)
             
-            self.status_update.emit(f"Virtual port created: {self.slave_name}")
-            self.port_created.emit(self.slave_name)
+            # Create custom symbolic link if requested
+            if self.custom_name:
+                self.create_custom_symlink()
+            
+            port_to_display = self.custom_symlink if self.custom_symlink else self.slave_name
+            self.status_update.emit(f"Virtual port created: {port_to_display}")
+            self.port_created.emit(port_to_display)
             
             self.running = True
             
@@ -62,6 +70,29 @@ class VirtualSerialPort(QThread):
         finally:
             self.cleanup()
     
+    def create_custom_symlink(self):
+        """Create a custom symbolic link to the pts device"""
+        try:
+            # Use a temporary directory or /tmp for the symlink
+            if self.custom_name.startswith('/'):
+                symlink_path = self.custom_name
+            else:
+                # If no absolute path given, create in /tmp
+                symlink_path = f"/tmp/{self.custom_name}"
+            
+            # Remove existing symlink if it exists
+            if os.path.exists(symlink_path) or os.path.islink(symlink_path):
+                os.unlink(symlink_path)
+            
+            # Create the symbolic link
+            os.symlink(self.slave_name, symlink_path)
+            self.custom_symlink = symlink_path
+            self.status_update.emit(f"Custom symlink created: {symlink_path} -> {self.slave_name}")
+            
+        except Exception as e:
+            self.status_update.emit(f"Failed to create custom symlink: {str(e)}")
+            self.custom_symlink = None
+    
     def send_data(self, data):
         """Send data to the virtual port"""
         if self.master_fd and self.running:
@@ -79,6 +110,16 @@ class VirtualSerialPort(QThread):
     def cleanup(self):
         """Clean up resources"""
         self.running = False
+        
+        # Remove custom symlink if it exists
+        if self.custom_symlink and (os.path.exists(self.custom_symlink) or os.path.islink(self.custom_symlink)):
+            try:
+                os.unlink(self.custom_symlink)
+                self.status_update.emit(f"Custom symlink removed: {self.custom_symlink}")
+            except Exception as e:
+                self.status_update.emit(f"Error removing symlink: {str(e)}")
+            self.custom_symlink = None
+        
         if self.master_fd:
             try:
                 os.close(self.master_fd)
@@ -93,9 +134,10 @@ class VirtualSerialPort(QThread):
         self.wait()
 
 class MockDevice(QMainWindow):
-    def __init__(self):
+    def __init__(self, custom_port_name=None):
         super().__init__()
         self.virtual_port = None
+        self.custom_port_name = custom_port_name
         self.init_ui()
         self.create_virtual_port()
         
@@ -226,7 +268,7 @@ class MockDevice(QMainWindow):
     
     def create_virtual_port(self):
         """Create the virtual serial port"""
-        self.virtual_port = VirtualSerialPort()
+        self.virtual_port = VirtualSerialPort(self.custom_port_name)
         self.virtual_port.port_created.connect(self.on_port_created)
         self.virtual_port.data_received.connect(self.on_data_received)
         self.virtual_port.status_update.connect(self.on_status_update)
@@ -234,10 +276,23 @@ class MockDevice(QMainWindow):
     
     def on_port_created(self, port_name):
         """Handle virtual port creation"""
-        self.port_label.setText(f"Port: {port_name}")
+        # Show both the symlink and actual device
+        actual_device = None
+        if self.virtual_port and self.virtual_port.slave_name:
+            actual_device = self.virtual_port.slave_name
+        
+        display_text = f"Port: {port_name}"
+        if actual_device and port_name != actual_device:
+            display_text += f"\nActual: {actual_device}"
+        
+        self.port_label.setText(display_text)
         self.port_label.setStyleSheet("font-weight: bold; font-size: 12px; color: #81c784;")
         self.set_send_buttons_enabled(True)
+        
         self.log_message(f"Virtual port created: {port_name}")
+        if actual_device and port_name != actual_device:
+            self.log_message(f"Actual device: {actual_device}")
+        self.log_message("You can connect to either address - they're identical")
         self.log_message("You can now connect your Host Controller to this port")
     
     def on_data_received(self, data):
@@ -316,6 +371,9 @@ def main():
         print("Virtual TTY creation is not supported on Windows natively")
         sys.exit(1)
     
+    # Set default custom port name
+    custom_port_name = "input-virtual"
+    
     app = QApplication(sys.argv)
     app.setApplicationName("Mock TTY Device")
     
@@ -355,10 +413,11 @@ def main():
     # --- End dark mode styling ---
     
     # Create and show main window
-    window = MockDevice()
+    window = MockDevice(custom_port_name)
     window.show()
     
     print("Mock TTY Device started")
+    print(f"Creating custom port name: {custom_port_name}")
     print("This will create a virtual serial port for testing the Host Controller")
     
     # Start event loop

@@ -1,0 +1,16 @@
+{
+	"folders": [
+		{
+			"path": "."
+		},
+		{
+			"name": "nodemcu_arduino_try0",
+			"path": "../../Documents/PlatformIO/Projects/nodemcu_arduino_try0"
+		},
+		{
+			"name": "input-device",
+			"path": "../../Documents/PlatformIO/Projects/input-device"
+		}
+	],
+	"settings": {}
+}
