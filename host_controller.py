@@ -15,10 +15,11 @@ import serial
 import json
 import logging
 import signal
+import argparse
 from datetime import datetime
 
 class ButtonController:
-    def __init__(self, config_file="controller_config.json"):
+    def __init__(self, config_file="controller_config.json", start_virtual=True):
         self.devices = self.find_devices()
         self.running_processes = {}
         self.serial_ports = {}
@@ -26,6 +27,7 @@ class ButtonController:
         self.config_file = config_file
         self.hardware_mode = len(self.devices) > 0
         self.venv_python = self.get_venv_python()
+        self.start_virtual = start_virtual
         
         self.setup_logging()
         self.setup_signal_handlers()
@@ -44,6 +46,94 @@ class ButtonController:
                 found_devices.append(device_path)
         
         return found_devices
+    
+    def is_virtual_device_running(self):
+        """Check if virtual input device is already running"""
+        try:
+            # Check if the virtual device file exists
+            if os.path.exists('/tmp/input-virtual'):
+                # Try to find the process
+                result = subprocess.run(
+                    ['pgrep', '-f', 'virtual_input_device.py'],
+                    capture_output=True,
+                    text=True
+                )
+                return result.returncode == 0 and result.stdout.strip()
+            return False
+        except Exception as e:
+            self.logger.debug(f"Error checking virtual device status: {e}")
+            return False
+    
+    def start_virtual_device(self):
+        """Start virtual input device in a new terminal window"""
+        if not self.start_virtual:
+            self.logger.info("Virtual device startup disabled by --novirtual flag")
+            return False
+            
+        if self.is_virtual_device_running():
+            self.logger.info("Virtual input device already running")
+            return True
+            
+        try:
+            # Get terminal command
+            terminal_cmd = self.get_terminal_command()
+            script_command = f"{self.venv_python} virtual_input_device.py"
+            
+            # Different terminal emulators have different syntax
+            if terminal_cmd[0] == 'gnome-terminal':
+                full_cmd = terminal_cmd + [f"{script_command}; echo ''; echo 'Virtual device finished. Press Enter to close terminal...'; read"]
+            elif terminal_cmd[0] in ['xfce4-terminal', 'mate-terminal', 'lxterminal']:
+                full_cmd = terminal_cmd + [f"bash -c '{script_command}; echo; echo \"Virtual device finished. Press Enter to close terminal...\"; read'"]
+            else:
+                full_cmd = terminal_cmd + ['bash', '-c', f"{script_command}; echo; echo 'Virtual device finished. Press Enter to close terminal...'; read"]
+            
+            self.logger.info("Starting virtual input device in new terminal...")
+            self.logger.debug(f"Command: {' '.join(full_cmd)}")
+            
+            # Start the terminal with the script
+            terminal_process = subprocess.Popen(
+                full_cmd,
+                cwd=os.getcwd()
+            )
+            
+            # Give it time to start
+            time.sleep(2)
+            
+            # Verify it started
+            if self.is_virtual_device_running():
+                self.logger.info("✅ Virtual input device started successfully")
+                self.running_processes['virtual_device'] = terminal_process
+                return True
+            else:
+                self.logger.warning("⚠️  Virtual device may not have started properly")
+                return False
+                
+        except Exception as e:
+            self.logger.error(f"Failed to start virtual input device: {e}")
+            return False
+    
+    def stop_virtual_device(self):
+        """Stop virtual input device"""
+        try:
+            # Kill the virtual device process
+            result = subprocess.run(
+                ['pkill', '-f', 'virtual_input_device.py'],
+                capture_output=True,
+                text=True
+            )
+            
+            # Clean up the virtual device file
+            if os.path.exists('/tmp/input-virtual'):
+                os.remove('/tmp/input-virtual')
+                
+            # Remove from running processes
+            if 'virtual_device' in self.running_processes:
+                del self.running_processes['virtual_device']
+                
+            self.logger.info("Virtual input device stopped")
+            
+        except Exception as e:
+            self.logger.error(f"Error stopping virtual device: {e}")
     
     def get_terminal_command(self):
         """Get the best available terminal emulator command"""
@@ -165,11 +255,25 @@ class ButtonController:
     
     def monitor_buttons(self):
         """Main button monitoring loop - handles multiple devices"""
-        if not self.hardware_mode:
+        
+        # Start virtual input device if enabled and needed
+        if self.start_virtual and not any('/tmp/input-virtual' in device for device in self.devices):
+            self.logger.info("Starting virtual input device for testing...")
+            if self.start_virtual_device():
+                # Re-scan for devices to include the virtual one
+                time.sleep(1)
+                self.devices = self.find_devices()
+                self.logger.info(f"Updated device list: {self.devices}")
+        
+        if not self.devices:
+            self.logger.warning("No input devices found")
             self.logger.info("Software-only mode: Hardware button monitoring disabled")
-            self.logger.info("Available commands can be triggered via keyboard input or API")
+            self.logger.info("Available commands can be triggered via keyboard input")
             self.software_mode_loop()
             return
+        
+        if not any('/dev/input-device' in device for device in self.devices):
+            self.logger.info("Hardware device not found - using virtual device for testing")
         
         # Set monitoring flag BEFORE starting threads
         self.monitoring = True
@@ -506,6 +610,9 @@ class ButtonController:
         self.logger.info("Shutdown signal received")
         self.monitoring = False
         
+        # Stop virtual device if running
+        self.stop_virtual_device()
+        
         # Stop all running processes
         for name, process_info in self.running_processes.items():
             try:
@@ -552,8 +659,44 @@ class ButtonController:
 
 def main():
     """Main function"""
+    parser = argparse.ArgumentParser(
+        description='Host Controller - Hardware Button to Script Bridge',
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""
+Examples:
+  python host_controller.py                    # Start with virtual device (default)
+  python host_controller.py --novirtual        # Start without virtual device
+  
+The virtual input device provides a test interface when no hardware is connected.
+        """
+    )
+    
+    parser.add_argument(
+        '--novirtual',
+        action='store_true',
+        help='Do not start virtual input device automatically'
+    )
+    
+    parser.add_argument(
+        '--config',
+        default='controller_config.json',
+        help='Configuration file path (default: controller_config.json)'
+    )
+    
+    args = parser.parse_args()
+    
     try:
-        controller = ButtonController()
+        start_virtual = not args.novirtual
+        controller = ButtonController(
+            config_file=args.config,
+            start_virtual=start_virtual
+        )
+        
+        if start_virtual:
+            print("🎮 Host Controller with Virtual Device Support")
+        else:
+            print("🎮 Host Controller (Hardware Only)")
+            
         controller.monitor_buttons()
     except KeyboardInterrupt:
         print("\nShutdown requested by user")

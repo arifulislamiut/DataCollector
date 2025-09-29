@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-1080p Motion Capture with Video Recording
-Captures 1080p images on motion detection and records complete session video
+1080p Command-Based Image Capture
+Captures 1080p images on command via serial listener
 """
 
 import cv2
@@ -10,13 +10,14 @@ import threading
 import signal
 import sys
 import os
+import serial
 from datetime import datetime
 from collections import deque
 import logging
 import subprocess
 import re
 
-class MotionCapture1080p:
+class CommandBasedCapture1080p:
     def __init__(self):
         # Fixed configuration - no user input
         self.camera_index = 0
@@ -24,9 +25,14 @@ class MotionCapture1080p:
         self.width, self.height = 1920, 1080
         self.resolution_name = "1080p"
         self.jpeg_quality = 95
-        self.motion_threshold = 1000  # 1k pixel changes for high sensitivity
-        self.motion_cooldown = 1.0  # 1 second minimum delay for faster response
         self.base_storage_path = "collection"
+        
+        # Serial port configuration
+        self.devices = self.find_devices()
+        self.serial_ports = {}
+        self.monitoring = False
+        self.command_stats = {'received': 0, 'processed': 0, 'errors': 0}
+        self.last_command_time = 0
         
         # Camera and capture state
         self.cap = None
@@ -36,14 +42,8 @@ class MotionCapture1080p:
         self.saved_images = 0
         self.start_time = None
         
-        # Video recording
-        self.video_writer = None
+        # Video recording - removed for command-based capture
         self.session_folder = None
-        self.video_filename = None
-        
-        # Motion detection
-        self.last_motion_save = 0
-        self.prev_frame = None
         
         # Preview settings
         self.show_preview = False
@@ -69,6 +69,20 @@ class MotionCapture1080p:
         # Initialize screen detection and preview
         self.detect_screen()
     
+    def find_devices(self):
+        """Find all available input devices"""
+        device_candidates = [
+            '/dev/input-device',      # Hardware device
+            '/tmp/input-virtual'      # Mock device for testing
+        ]
+        
+        found_devices = []
+        for device_path in device_candidates:
+            if os.path.exists(device_path):
+                found_devices.append(device_path)
+        
+        return found_devices
+    
     def signal_handler(self, sig, frame):
         self.logger.info("Stopping capture...")
         self.stop_capture()
@@ -92,6 +106,227 @@ class MotionCapture1080p:
             return True
         except Exception as e:
             self.logger.error(f"Failed to create session folder: {e}")
+            return False
+    
+    def setup_server_socket(self):
+        """Setup serial port monitoring for command listening"""
+        if not self.devices:
+            self.logger.warning("No input devices found")
+            self.logger.warning("Connect ESP32/NodeMCU or run setup_hardware.sh for hardware button support.")
+            return False
+        
+        self.logger.info(f"Found {len(self.devices)} input device(s): {self.devices}")
+        return True
+    
+    def start_monitoring(self):
+        """Start monitoring all available devices"""
+        if not self.setup_server_socket():
+            return False
+            
+        self.monitoring = True
+        self.logger.info("🔍 Starting serial device monitoring...")
+        self.logger.info(f"📡 Listening for commands on devices: {self.devices}")
+        self.logger.info("📋 Supported commands: func1 (capture image), quit/stop (exit)")
+        
+        # Start monitoring each device in its own thread
+        monitor_threads = []
+        for device_path in self.devices:
+            thread = threading.Thread(
+                target=self.monitor_single_device, 
+                args=(device_path,), 
+                daemon=True
+            )
+            thread.start()
+            monitor_threads.append(thread)
+            self.logger.info(f"🔧 Started monitoring thread for {device_path}")
+        
+        self.logger.info("✅ Serial monitoring started successfully")
+        return True
+    
+    def stop_monitoring(self):
+        """Stop monitoring all devices"""
+        self.logger.info("Stopping serial monitoring...")
+        self.monitoring = False
+        
+        # Close all serial ports
+        for device_path, ser in list(self.serial_ports.items()):
+            try:
+                ser.close()
+                self.logger.debug(f"Closed serial port: {device_path}")
+            except Exception as e:
+                self.logger.error(f"Error closing {device_path}: {e}")
+        
+        self.serial_ports.clear()
+        self.logger.info("Serial monitoring stopped")
+    
+    def monitor_single_device(self, device_path):
+        """Monitor a single device in its own thread"""
+        retry_count = 0
+        max_retries = 5
+        
+        self.logger.debug(f"Starting monitor thread for {device_path}")
+        
+        while self.monitoring and retry_count < max_retries:
+            try:
+                self.logger.info(f"Opening serial connection: {device_path}")
+                
+                with serial.Serial(
+                    port=device_path,
+                    baudrate=115200,
+                    timeout=0.1,  # Reduced timeout for faster response
+                    bytesize=serial.EIGHTBITS,
+                    parity=serial.PARITY_NONE,
+                    stopbits=serial.STOPBITS_ONE
+                ) as ser:
+                    
+                    self.serial_ports[device_path] = ser
+                    self.logger.info(f"Connected to {device_path}")
+                    
+                    # Log buffer settings for debugging
+                    self.logger.debug(f"Serial settings for {device_path}:")
+                    self.logger.debug(f"  Baudrate: {ser.baudrate}")
+                    self.logger.debug(f"  Timeout: {ser.timeout}s")
+                    self.logger.debug(f"  Buffer size: {ser.in_waiting} (initial)")
+                    
+                    # Reset retry counter on successful connection
+                    retry_count = 0
+                    
+                    while self.monitoring:
+                        try:
+                            # Process all available data in buffer
+                            while ser.in_waiting > 0:
+                                self.logger.debug(f"📊 Buffer status on {device_path}: {ser.in_waiting} bytes waiting")
+                                
+                                # Read all available data
+                                try:
+                                    raw_data = ser.readline()
+                                    if not raw_data:
+                                        break
+                                        
+                                    self.logger.info(f"📥 Raw data received from {device_path}: {raw_data}")
+                                    command = raw_data.decode('utf-8', errors='ignore').strip().lower()
+                                    self.logger.info(f"📋 Decoded command from {device_path}: '{command}'")
+                                    
+                                    if command:
+                                        self.logger.info(f"✅ Processing command: '{command}' from {device_path}")
+                                        self.handle_command(command, device_path)
+                                    else:
+                                        self.logger.warning(f"⚠️  Empty command received from {device_path}")
+                                        
+                                except UnicodeDecodeError as e:
+                                    self.logger.warning(f"⚠️  Failed to decode data from {device_path}: {e}")
+                                except Exception as e:
+                                    self.logger.error(f"❌ Error processing data from {device_path}: {e}")
+                                    break
+                            
+                            # Shorter sleep for more responsive monitoring
+                            time.sleep(0.01)  # 10ms sleep instead of 100ms
+                            
+                            # Periodic status check (every 10 seconds)
+                            if not hasattr(self, '_last_status_log'):
+                                self._last_status_log = time.time()
+                            elif time.time() - self._last_status_log > 10:
+                                self.logger.debug(f"📊 Status {device_path}: Commands={self.command_stats['received']}, Buffer={ser.in_waiting}b")
+                                self._last_status_log = time.time()
+                            
+                        except serial.SerialException as e:
+                            self.logger.error(f"Serial read error on {device_path}: {e}")
+                            break
+                        except Exception as e:
+                            self.logger.error(f"Unexpected error in monitoring loop for {device_path}: {e}")
+                            break
+                            
+            except serial.SerialException as e:
+                retry_count += 1
+                self.logger.error(f"Failed to open {device_path}: {e}")
+                if retry_count < max_retries and self.monitoring:
+                    wait_time = retry_count * 2  # Exponential backoff
+                    self.logger.info(f"Retrying {device_path} in {wait_time} seconds... ({retry_count}/{max_retries})")
+                    time.sleep(wait_time)
+                else:
+                    if self.monitoring:
+                        self.logger.error(f"Max retries reached for {device_path}")
+                    break
+            except Exception as e:
+                self.logger.error(f"Unexpected error on {device_path}: {e}")
+                break
+            finally:
+                # Clean up serial port reference
+                if device_path in self.serial_ports:
+                    del self.serial_ports[device_path]
+        
+        self.logger.info(f"Monitoring stopped for {device_path}")
+    
+    def handle_command(self, command, device_source=None):
+        """Handle serial commands"""
+        device_info = f" (from {device_source})" if device_source else ""
+        current_time = time.time()
+        
+        # Update statistics
+        self.command_stats['received'] += 1
+        time_since_last = current_time - self.last_command_time if self.last_command_time > 0 else 0
+        self.last_command_time = current_time
+        
+        self.logger.info(f"🎯 Command #{self.command_stats['received']}: '{command.upper()}'{device_info}")
+        if time_since_last > 0:
+            self.logger.debug(f"⏱️  Time since last command: {time_since_last:.3f}s")
+        
+        try:
+            if command == "func1":
+                self.logger.info(f"📸 FUNC1 command triggered - capturing image{device_info}")
+                success = self.capture_single_image()
+                if success:
+                    self.command_stats['processed'] += 1
+                    self.logger.info(f"✅ Image capture completed successfully{device_info}")
+                else:
+                    self.command_stats['errors'] += 1
+                    self.logger.error(f"❌ Image capture failed{device_info}")
+            elif command == "quit" or command == "stop":
+                self.logger.info(f"🛑 Stop command received{device_info}")
+                self.command_stats['processed'] += 1
+                self.stop_capture()
+            else:
+                self.logger.warning(f"❓ Unknown command: '{command}'{device_info}")
+                self.logger.info("📋 Available commands: func1, quit, stop")
+                self.command_stats['errors'] += 1
+                
+        except Exception as e:
+            self.command_stats['errors'] += 1
+            self.logger.error(f"❌ Error handling command '{command}': {e}")
+    
+    def capture_single_image(self):
+        """Capture and save a single image"""
+        self.logger.info("📷 Starting image capture...")
+        
+        if not self.cap or not self.cap.isOpened():
+            self.logger.error("❌ Camera not initialized")
+            return False
+            
+        try:
+            self.logger.debug("📹 Reading frame from camera...")
+            ret, frame = self.cap.read()
+            if not ret:
+                self.logger.error("❌ Failed to capture frame from camera")
+                return False
+            
+            self.logger.debug(f"✅ Frame captured successfully - size: {frame.shape}")
+            self.frame_count += 1
+            current_time = time.time()
+            self.frame_times.append(current_time)
+            
+            # Save the frame
+            self.logger.info("💾 Saving captured frame...")
+            success = self.save_frame(frame)
+            
+            if success:
+                self.logger.info(f"✅ Image #{self.saved_images} saved successfully")
+            else:
+                self.logger.error("❌ Failed to save image")
+                
+            return success
+            
+        except Exception as e:
+            self.logger.error(f"❌ Error capturing image: {e}")
             return False
     
     def detect_screen(self):
@@ -168,19 +403,19 @@ class MotionCapture1080p:
             device = f"/dev/video{self.camera_index}"
             self.logger.info(f"🔧 Configuring MX Brio via v4l2-ctl on {device}")
             
-            # Dictionary of v4l2 settings for balanced fabric capture (motion blur vs brightness)
+            # Dictionary of v4l2 settings for balanced image capture
             v4l2_settings = {
                 'auto_exposure': 1,              # Manual exposure mode
-                'exposure_time_absolute': 5,    # Balanced shutter (faster than default, brighter than 5)
+                'exposure_time_absolute': 5,    # Balanced shutter
                 'gain': 255,                     # Maximum gain for fast shutter
                 'brightness': 200,               # High brightness compensation
-                'contrast': 200,                 # Maximum contrast for fabric patterns
-                'sharpness': 255,               # Maximum sharpness for texture detail
-                'saturation': 100,              # Reduced saturation for motion clarity
+                'contrast': 200,                 # Maximum contrast
+                'sharpness': 255,               # Maximum sharpness for detail
+                'saturation': 100,              # Standard saturation
                 'focus_automatic_continuous': 0, # Manual focus
                 'focus_absolute': 50,            # Medium focus distance
                 'white_balance_automatic': 0,    # Manual white balance
-                'white_balance_temperature': 4000, # Neutral white balance (daylight balanced)
+                'white_balance_temperature': 4000, # Neutral white balance
                 'power_line_frequency': 1,       # 60Hz (avoid flicker)
                 'backlight_compensation': 0      # Disable backlight compensation
             }
@@ -258,7 +493,7 @@ class MotionCapture1080p:
             self.logger.info(f"  FPS: {fps}")
             self.logger.info(f"  Format: {fourcc_str}")
             self.logger.info(f"  Buffer Size: {buffer_size}")
-            self.logger.info("  --- MOTION BLUR SETTINGS ---")
+            self.logger.info("  --- IMAGE QUALITY SETTINGS ---")
             self.logger.info(f"  Exposure: {exposure} (lower = faster shutter)")
             self.logger.info(f"  Gain: {gain}")
             self.logger.info(f"  Brightness: {brightness}")
@@ -288,6 +523,8 @@ class MotionCapture1080p:
             filename = self.get_image_filename()
             filepath = os.path.join(self.session_folder, filename)
             
+            self.logger.debug(f"💾 Saving image to: {filepath}")
+            
             # Save image with high quality
             success = cv2.imwrite(filepath, frame, [cv2.IMWRITE_JPEG_QUALITY, self.jpeg_quality])
             
@@ -295,14 +532,14 @@ class MotionCapture1080p:
                 self.saved_images += 1
                 # Get file size for logging
                 file_size = os.path.getsize(filepath) / (1024 * 1024)  # MB
-                self.logger.info(f"Motion detected - Saved {self.resolution_name}: {filename} ({file_size:.1f} MB)")
+                self.logger.info(f"✅ Image saved: {filename} ({file_size:.1f} MB) - Total captures: {self.saved_images}")
                 return True
             else:
-                self.logger.error(f"Failed to save image: {filepath}")
+                self.logger.error(f"❌ Failed to save image: {filepath}")
                 return False
                 
         except Exception as e:
-            self.logger.error(f"Error saving frame: {e}")
+            self.logger.error(f"❌ Error saving frame: {e}")
             return False
     
     def initialize_camera(self):
@@ -345,15 +582,13 @@ class MotionCapture1080p:
             self.width, self.height = actual_width, actual_height
             
             # Log final settings
-            self.logger.info("✅ 1080p Camera initialized for ultra-fast fabric capture (horizontal motion):")
+            self.logger.info("✅ 1080p Camera initialized for command-based capture:")
             self.logger.info(f"  Resolution: {actual_width}x{actual_height} ({self.resolution_name})")
             self.logger.info(f"  FPS: {actual_fps}")
             self.logger.info(f"  Format: {fourcc_str}")
             self.logger.info(f"  Exposure: {actual_exposure} (fast shutter for sharp motion)")
             self.logger.info(f"  Gain: {actual_gain} (compensates for fast exposure)")
             self.logger.info(f"  JPEG Quality: {self.jpeg_quality}%")
-            self.logger.info(f"  Motion threshold: {self.motion_threshold} pixels")
-            self.logger.info(f"  Motion cooldown: {self.motion_cooldown}s")
             self.logger.info(f"  Session folder: {self.session_folder}")
             
             # Display all current camera settings for verification
@@ -364,54 +599,7 @@ class MotionCapture1080p:
         except Exception as e:
             self.logger.error(f"Camera initialization error: {e}")
             return False
-    
-    def initialize_video_writer(self):
-        """Initialize video writer for session recording"""
-        try:
-            session_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-            self.video_filename = os.path.join(self.session_folder, f"session_{session_timestamp}.mp4")
-            
-            # Use H.264 codec for good compression and compatibility
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            
-            # Create video writer with 1080p resolution at 25fps
-            self.video_writer = cv2.VideoWriter(
-                self.video_filename,
-                fourcc,
-                25.0,  # FPS
-                (self.width, self.height)
-            )
-            
-            if self.video_writer.isOpened():
-                self.logger.info(f"Video recording initialized: {os.path.basename(self.video_filename)}")
-                return True
-            else:
-                self.logger.error("Failed to initialize video writer")
-                return False
-                
-        except Exception as e:
-            self.logger.error(f"Video writer initialization error: {e}")
-            return False
-    
-    def detect_motion(self, frame):
-        """Detect motion using full resolution processing for 1080p"""
-        if self.prev_frame is None:
-            self.prev_frame = frame.copy()
-            return False
-        
-        # For 1080p, use full resolution for motion detection
-        # Convert to grayscale
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        prev_gray = cv2.cvtColor(self.prev_frame, cv2.COLOR_BGR2GRAY)
-        
-        # Calculate difference with higher sensitivity
-        diff = cv2.absdiff(gray, prev_gray)
-        motion_pixels = cv2.countNonZero(cv2.threshold(diff, 15, 255, cv2.THRESH_BINARY)[1])  # Lower threshold for more sensitivity
-        
-        # Update previous frame
-        self.prev_frame = frame.copy()
-        
-        return motion_pixels > self.motion_threshold
+
     
     def scale_frame_for_preview(self, frame):
         """Scale frame to fit screen resolution maintaining aspect ratio"""
@@ -461,28 +649,32 @@ class MotionCapture1080p:
                 
                 self.logger.info(f"{self.resolution_name} Capture - Frames: {self.frame_count:5d} | "
                                f"FPS: {current_fps:4.1f} | "
-                               f"Motion saves: {self.saved_images:4d} | "
+                               f"Command captures: {self.saved_images:4d} | "
                                f"Runtime: {elapsed:.0f}s")
     
     def capture_and_record(self):
-        """Main capture loop with motion detection and video recording"""
+        """Main capture loop with command-based image capture"""
         if not self.initialize_camera():
-            return False
-        
-        if not self.initialize_video_writer():
             return False
         
         self.running = True
         self.start_time = time.time()
         
-        self.logger.info(f"Starting {self.resolution_name} motion capture with video recording...")
+        self.logger.info(f"Starting {self.resolution_name} command-based capture...")
+        self.logger.info("Send 'func1' via serial to capture images")
         self.logger.info("Press Ctrl+C to stop")
+        
+        # Start serial monitoring
+        if not self.start_monitoring():
+            self.logger.error("Failed to start serial monitoring")
+            return False
         
         # Start logging thread
         log_thread = threading.Thread(target=self.log_stats, daemon=True)
         log_thread.start()
         
         try:
+            # Main loop - just keep camera active and handle preview
             while self.running:
                 ret, frame = self.cap.read()
                 if not ret:
@@ -493,30 +685,18 @@ class MotionCapture1080p:
                 self.frame_times.append(current_time)
                 self.frame_count += 1
                 
-                # Write frame to video (every frame)
-                if self.video_writer:
-                    self.video_writer.write(frame)
-                
-                # Always check for motion to maintain algorithm state
-                motion_detected = self.detect_motion(frame)
-                
-                # Only save if motion detected and cooldown period has passed
-                if motion_detected and (current_time - self.last_motion_save >= self.motion_cooldown):
-                    self.save_frame(frame)
-                    self.last_motion_save = current_time
-                
                 # Display preview if screen detected
                 if self.show_preview:
                     # Scale frame to fit screen resolution
                     preview_frame = self.scale_frame_for_preview(frame)
                     
                     # Use static window name to prevent multiple windows
-                    window_name = "Motion Capture Preview"
+                    window_name = "Command Capture Preview"
                     cv2.imshow(window_name, preview_frame)
                     
                     # Update window title with capture count (if possible)
                     try:
-                        cv2.setWindowTitle(window_name, f"{self.resolution_name} Motion Capture - {self.saved_images} captures")
+                        cv2.setWindowTitle(window_name, f"{self.resolution_name} Command Capture - {self.saved_images} captures")
                     except:
                         pass  # Ignore if setWindowTitle not available
                     
@@ -525,6 +705,9 @@ class MotionCapture1080p:
                     if key == ord('q'):
                         self.logger.info("Preview window closed - stopping capture")
                         break
+                else:
+                    # No preview - just small delay to prevent CPU spinning
+                    time.sleep(0.1)
         
         except Exception as e:
             self.logger.error(f"Capture error: {e}")
@@ -538,14 +721,12 @@ class MotionCapture1080p:
         """Stop capture and cleanup"""
         self.running = False
         
+        # Stop serial monitoring
+        self.stop_monitoring()
+        
         # Release camera
         if self.cap:
             self.cap.release()
-        
-        # Close video writer
-        if self.video_writer:
-            self.video_writer.release()
-            self.logger.info(f"Video saved: {os.path.basename(self.video_filename)}")
         
         cv2.destroyAllWindows()
         
@@ -557,14 +738,19 @@ class MotionCapture1080p:
             self.logger.info("=" * 60)
             self.logger.info("SESSION SUMMARY:")
             self.logger.info(f"  Duration: {elapsed:.1f} seconds")
-            self.logger.info(f"  Total frames: {self.frame_count}")
-            self.logger.info(f"  Motion captures: {self.saved_images}")
+            self.logger.info(f"  Total frames processed: {self.frame_count}")
+            self.logger.info(f"  Command captures: {self.saved_images}")
             self.logger.info(f"  Average FPS: {avg_fps:.1f}")
             self.logger.info(f"  Session folder: {os.path.abspath(self.session_folder)}")
             
-            if self.video_filename and os.path.exists(self.video_filename):
-                video_size = os.path.getsize(self.video_filename) / (1024 * 1024)  # MB
-                self.logger.info(f"  Video file: {os.path.basename(self.video_filename)} ({video_size:.1f} MB)")
+            # Command statistics
+            self.logger.info("  --- COMMAND STATISTICS ---")
+            self.logger.info(f"  Commands received: {self.command_stats['received']}")
+            self.logger.info(f"  Commands processed: {self.command_stats['processed']}")
+            self.logger.info(f"  Command errors: {self.command_stats['errors']}")
+            if self.command_stats['received'] > 0:
+                success_rate = (self.command_stats['processed'] / self.command_stats['received']) * 100
+                self.logger.info(f"  Success rate: {success_rate:.1f}%")
             
             # Calculate image storage
             if self.saved_images > 0:
@@ -576,20 +762,28 @@ class MotionCapture1080p:
             self.logger.info("=" * 60)
 
 def main():
-    """Main function - no user input required"""
-    print("🎥 1080p Motion Capture with Video Recording")
-    print("==========================================")
+    """Main function - command-based capture via serial"""
+    print("🎥 1080p Command-Based Image Capture")
+    print("====================================")
     print("Configuration:")
     print("  • Resolution: 1080p (1920x1080)")
-    print("  • Mode: Motion detection")
-    print("  • Threshold: 1,000 pixel changes")
-    print("  • Cooldown: 1 second between captures")
-    print("  • Video: Complete session recording")
+    print("  • Mode: Command-based capture")
+    print("  • Trigger: 'func1' via serial port")
     print("  • Storage: collection/yyyy-mm-dd-hh-mm/")
-    print()
+    print("  • Device: /dev/input-device or /tmp/input-virtual")
+    print("")
+    print("📡 Enhanced Logging & Reliability:")
+    print("  • 📥 Shows all received data")
+    print("  • 📋 Logs command processing with timing")
+    print("  • 📸 Detailed capture workflow")
+    print("  • 💾 File save confirmation")
+    print("  • 🔄 Processes all buffered commands")
+    print("  • ⏱️  Reduced timeouts (100ms → 10ms)")
+    print("  • 📊 Command success rate tracking")
+    print("")
     
     # Create and run capture
-    capture = MotionCapture1080p()
+    capture = CommandBasedCapture1080p()
     success = capture.capture_and_record()
     
     return 0 if success else 1
